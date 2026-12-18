@@ -1,7 +1,7 @@
 {
   "name": "magpie-dumate-hardened",
-  "version": "0.3.0-hardened.1",
-  "description": "Baidu DuMate (百度搭子) provider for Magpie, hardened: per-account serial gate + interaction-window token bucket + guard-retry-after-ms cooldown passthrough + official client fingerprint headers",
+  "version": "0.3.0-hardened.2",
+  "description": "Baidu DuMate provider for Magpie, hardened for DuMate desktop 1.0.102: live /models catalog, updated client headers, per-account gate, window token bucket, cooldown passthrough",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",

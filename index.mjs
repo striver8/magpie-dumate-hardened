@@ -26,7 +26,7 @@ import { createDecipheriv } from "node:crypto"
 import { readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { desktopUserDataDir } from "./paths.mjs"
-import { loadModels } from "./models.mjs"
+import { loadModels, importGatewayModels } from "./models.mjs"
 import { normalizeReasoningBody } from "./reasoning.mjs"
 import { createRateGuard, parseCooldown, withRetryAfter } from "./rate-guard.mjs"
 
@@ -37,8 +37,11 @@ const CONSOLE_BASE = "https://console.bce.baidu.com"
 const LOGIN_URL = "https://login.bce.baidu.com/?from=oa_dumate&redirect=https%3A%2F%2Fconsole.bce.baidu.com%2F"
 const GATEWAY_BASE = "https://dumate-svc.baidu.com/gateway/apis/v1"
 
+const CLIENT_VERSION = "1.0.102"
+const CHANNEL = "1064598n"
 const UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) DuMate/1.0.82 Chrome/130.0.0.0 Electron/33.0.0 Safari/537.36"
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) DuMate/1.0.102 Chrome/150.0.7871.114 Electron/43.1.1 Safari/537.36"
+const CHAT_UA = "Go-http-client/1.1 ai-sdk/provider-utils/3.0.20 runtime/bun/1.4.5 DumateApp/1.0.102.652"
 
 const TOKEN_TTL_MS = 60 * 60 * 1000 // refresh token hourly; server gives ~14h
 
@@ -64,10 +67,10 @@ function turnKeyOf(bodyText) {
   }
 }
 
-/** Headers shaped like the official desktop client (UA split + W3C trace). */
-function officialChatHeaders(headers, { accountId, deviceId }) {
-  headers.set("User-Agent", "Go-http-client/1.1 ai-sdk/provider-utils/3.0.20 runtime/bun/1.3.14 DumateApp/1.0.100.585")
-  headers.set("Accept", "application/json")
+/** Headers shaped like the official desktop client 1.0.102 (UA split + W3C trace). */
+function officialChatHeaders(headers, { accountId, deviceId, sessionId }) {
+  headers.set("User-Agent", CHAT_UA)
+  headers.set("Accept", "*/*")
   if (accountId) {
     headers.set("X-Dumate-Account-Id", accountId)
     headers.set("X-Appbuilder-Dumate-Account-Id", accountId)
@@ -76,12 +79,62 @@ function officialChatHeaders(headers, { accountId, deviceId }) {
   headers.set("X-Dumate-Prd-Source", "personal")
   const requestId = globalThis.crypto?.randomUUID?.() ?? String(Date.now())
   headers.set("X-Dumate-Request-Id", requestId)
-  const baggage = ["dumate.request_id=" + requestId]
+  const sid = sessionId || ("ses_magpie_" + requestId)
+  headers.set("X-Dumate-Session-Id", sid)
+  const baggage = []
   if (accountId) baggage.push("dumate.uid=" + accountId)
+  baggage.push("dumate.request_id=" + requestId)
+  baggage.push("dumate.session_id=" + sid)
+  if (accountId) baggage.push("user.id=" + accountId)
+  if (deviceId) baggage.push("dumate.device_id=" + deviceId)
   headers.set("Baggage", baggage.join(","))
   const hex = (n) => Array.from({ length: n }, () => Math.floor(Math.random() * 256).toString(16).padStart(2, "0")).join("")
   headers.set("Traceparent", "00-" + hex(16) + "-" + hex(8) + "-01")
   return headers
+}
+
+/** Add the fields the 1.0.102 desktop sends on every chat request. */
+function normalizeClientBody(bodyText, accountId) {
+  if (typeof bodyText !== "string") return bodyText
+  try {
+    const b = JSON.parse(bodyText)
+    if (!b || typeof b !== "object" || Array.isArray(b)) return bodyText
+    if (b.extra_parameters && typeof b.extra_parameters === "object") return bodyText
+    b.extra_parameters = { request_source: "qianfan-desk", ...(accountId ? { user_domain_id: accountId } : {}) }
+    return JSON.stringify(b)
+  } catch { return bodyText }
+ }
+
+/** Device id written by the 1.0.102 desktop app (read-only). */
+function readDesktopDeviceId() {
+  try {
+    const j = JSON.parse(readFileSync(join(desktopUserDataDir(), "qianfan_desk_xdg", "data", "sts", "device_id.json"), "utf8"))
+    const id = String(j?.device_id ?? "")
+    return /^\d+\|(?:windows|darwin|linux)\.[0-9a-f]{64}$/i.test(id) ? id : ""
+  } catch { return "" }
+}
+
+// The 1.0.102 desktop gets its model catalog from the gateway /models endpoint.
+// Cache it briefly; fall back to opencode.json / snapshot when offline.
+let liveModelsCache = { at: 0, models: null }
+async function fetchLiveModels() {
+  if (liveModelsCache.models && Date.now() - liveModelsCache.at < 10 * 60_000) return liveModelsCache.models
+  try {
+    const d = readDesktopLogin()
+    if (!d) return null
+    const cookieHeader = buildCookieHeader(d.cookies, "console.bce.baidu.com")
+    const cred = await fetchGatewayToken(cookieHeader)
+    const headers = { Authorization: "Bearer " + cred.token, "User-Agent": CHAT_UA, Accept: "application/json",
+      "Accept-Language": "zh-CN", "X-Dumate-Prd-Source": "personal" }
+    const deviceId = readDesktopDeviceId()
+    if (deviceId) headers["X-Dumate-Device-Id"] = deviceId
+    if (d.accountId) { headers["X-Dumate-Account-Id"] = d.accountId; headers["X-Appbuilder-Dumate-Account-Id"] = d.accountId }
+    const res = await fetch(GATEWAY_BASE + "/models", { headers, signal: AbortSignal.timeout(6000) })
+    if (!res.ok) return null
+    const models = importGatewayModels(await res.json()).models
+    if (Object.keys(models).length) { liveModelsCache = { at: Date.now(), models }; return models }
+  } catch {}
+  return null
 }
 
 // Fallback model catalog (gateway has no /models endpoint). model-text is the
@@ -296,7 +349,11 @@ async function consoleGet(path, cookieStr) {
     headers: {
       Cookie: cookieStr,
       "User-Agent": UA,
+      "dumate-version": CLIENT_VERSION,
+      "X-Dumate-Client-Type": "desktop",
+      "X-Dumate-Channel": CHANNEL,
       Accept: "application/json",
+      "Accept-Language": "zh-CN",
       Referer: `${CONSOLE_BASE}/`,
     },
     // Never follow a redirect with cookies attached. Keep the 3xx response
@@ -334,7 +391,11 @@ async function consolePost(path, body, cookies) {
       Cookie: cookieStr,
       csrftoken,
       "User-Agent": UA,
+      "dumate-version": CLIENT_VERSION,
+      "X-Dumate-Client-Type": "desktop",
+      "X-Dumate-Channel": CHANNEL,
       Accept: "application/json",
+      "Accept-Language": "zh-CN",
     },
     body: JSON.stringify(body ?? {}),
     redirect: "manual",
@@ -399,6 +460,9 @@ export const DuMatePlugin = async (input = {}) => {
     config: async (config) => {
       config.provider ??= {}
       const was = config.provider[PROVIDER_ID] ?? {}
+      const freshModels = (await fetchLiveModels()) || loadModels({ stateDir: input.directory })
+      const legacyModelIds = new Set(["deepseek-v4-flash-0731", "deepseek-v4-pro", "deepseek-v41-flash", "glm-53", "glm-53-flash", "deepseek-v4-flash", "deepseek-v4-pro-0813"])
+      const keptWasModels = Object.fromEntries(Object.entries(was.models ?? {}).filter(([id]) => Object.hasOwn(freshModels, id) || !legacyModelIds.has(id)))
       config.provider[PROVIDER_ID] = {
         name: PROVIDER_NAME,
         npm: "@ai-sdk/openai-compatible",
@@ -418,11 +482,11 @@ export const DuMatePlugin = async (input = {}) => {
               },
             ]),
           ),
-          // Real catalog from the active DuMate account (metadata only).
-          // Falls back to the last snapshot / shipped reference when the
-          // desktop config is gone. User-added models stay last and win.
-          ...loadModels({ stateDir: input.directory }),
-          ...(was.models ?? {}),
+          // Live gateway /models catalog (new in 1.0.102) > desktop opencode.json
+          // > snapshot > shipped reference. Drop old models that the new gateway
+          // rejects with 403 instead of resurrecting them from was.models.
+          ...freshModels,
+          ...keptWasModels,
         },
       }
     },
@@ -511,6 +575,8 @@ export const DuMatePlugin = async (input = {}) => {
             let bodyText = init?.body
             if (bodyText === undefined && req) bodyText = await req.clone().text()
             bodyText = normalizeReasoningBody(bodyText)
+            const accountId = String(auth?.accountId ?? auth?.uid ?? cookieHeaderOf(cookies)).slice(0, 64)
+            bodyText = normalizeClientBody(bodyText, accountId)
             let cred
             try {
               cred = await fetchGatewayToken(cookieHeaderOf(cookies))
@@ -527,10 +593,10 @@ export const DuMatePlugin = async (input = {}) => {
             headers.delete("x-api-key")
             headers.delete("content-length")
             // ---- rate guard: official headers + per-account serial + window token ----
-            const accountId = String(auth?.accountId ?? auth?.uid ?? cookieHeaderOf(cookies)).slice(0, 64)
-            const deviceId = String(auth?.metadata?.deviceId ?? auth?.deviceId ?? "")
-            officialChatHeaders(headers, { accountId, deviceId })
+            const deviceId = String(auth?.metadata?.deviceId ?? auth?.deviceId ?? readDesktopDeviceId())
             const turnKey = turnKeyOf(bodyText)
+            const sessionId = "ses_magpie_" + (turnKey || (globalThis.crypto?.randomUUID?.() ?? String(Date.now())))
+            officialChatHeaders(headers, { accountId, deviceId, sessionId })
             const cooling = rateGuard.store.remaining(accountId)
             if (cooling > 0) {
               return new Response(
